@@ -230,11 +230,46 @@ class Campaign:
         self.publish(f"{job.title} · {item['status']}")
         return code == 0
 
+    def retry_smaller_pilot(self, job):
+        if job.id != "ark-pilot":
+            return False
+        item = self.items[job.id]
+        log_path = self.directory / item["log"]
+        if self.resume_checkpoint(log_path):
+            return False
+        log = log_path.read_text(errors="replace").rsplit("] $ ", 1)[-1]
+        if "cuda out of memory" not in log.lower():
+            return False
+        command = list(item["command"])
+        if "--batch-size" in command:
+            index = command.index("--batch-size")
+            batch = int(command[index + 1])
+            command = command[:index]
+        else:
+            batch = 16
+        if batch <= 4:
+            return False
+        batch //= 2
+        command += ["--batch-size", str(batch), "--accumulation", str(256 // batch)]
+        note = f"Retrying after CUDA ran out of memory at a microbatch of {batch * 2}."
+        item.update(command=command, status="waiting", note=note)
+        self.publish(note)
+        return True
+
     def execute(self):
         for job in self.jobs:
             if self.items[job.id]["status"] == "complete":
                 continue
-            if not self.wait_for(job) or not self.run(job):
+            if job.stage == "Ark routing comparison" and "--batch-size" not in self.items[job.id]["command"]:
+                pilot = self.items["ark-pilot"]["command"]
+                if "--batch-size" in pilot:
+                    self.items[job.id]["command"] += pilot[pilot.index("--batch-size"):][:4]
+            while self.wait_for(job):
+                if self.run(job):
+                    break
+                if not self.retry_smaller_pilot(job):
+                    return 1
+            else:
                 return 1
         self.publish("All ImageNet stages completed. See runs/a10/comparison.csv.")
         return 0

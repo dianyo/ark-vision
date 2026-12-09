@@ -18,7 +18,7 @@ import sys
 import torch
 
 expected = ("Linux", "x86_64", (3, 11), sys.argv[1], False)
-actual = (platform.system(), platform.machine(), sys.version_info[:2], torch.__version__, torch._C._GLIBCXX_USE_CXX11_ABI)
+actual = (platform.system(), platform.machine(), sys.version_info[:2], str(torch.__version__), torch._C._GLIBCXX_USE_CXX11_ABI)
 if actual != expected:
     raise SystemExit(f"CUDA wheel requires {expected}; found {actual}")
 print(f"Python {platform.python_version()}, PyTorch {torch.__version__}, CUDA {torch.version.cuda}")
@@ -60,9 +60,10 @@ PY
         fi
         "$uv_bin" pip install --python "$python" --index https://download.pytorch.org/whl/cu118 \
             'torch==2.1.1+cu118' 'torchvision==0.16.1+cu118'
+        "$uv_bin" pip install --python "$python" 'setuptools==69.5.1'
         check_runtime "$python" '2.1.1+cu118'
         checkout https://github.com/hustvl/Vim.git third_party/Vim vim/models_mamba.py
-        "$uv_bin" pip install --python "$python" -e . 'setuptools==69.5.1' einops 'transformers==4.35.2' \
+        "$uv_bin" pip install --python "$python" -e . einops 'transformers==4.35.2' \
             'https://github.com/state-spaces/mamba/releases/download/v1.1.1/mamba_ssm-1.1.1+cu118torch2.1cxx11abiFALSE-cp311-cp311-linux_x86_64.whl' \
             'https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.4.0/causal_conv1d-1.4.0+cu118torch2.1cxx11abiFALSE-cp311-cp311-linux_x86_64.whl'
         check_runtime "$python" '2.1.1+cu118'
