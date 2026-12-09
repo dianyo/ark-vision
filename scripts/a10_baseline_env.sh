@@ -3,10 +3,9 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 repo="$PWD"
-uv_bin=$(command -v uv || true)
-uv_bin=${uv_bin:-"$HOME/.local/bin/uv"}
-if [[ ! -x "$uv_bin" ]]; then
-    echo 'Install uv before setting up the baseline environments.' >&2
+export PATH="$HOME/.local/bin:$PATH"
+if ! uv_bin=$(command -v uv); then
+    echo 'Put the host uv executable on PATH before setting up the baseline environments.' >&2
     exit 1
 fi
 

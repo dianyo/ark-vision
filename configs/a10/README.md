@@ -49,7 +49,7 @@ The shared ImageNet root is `~/dianyo-fs/vision-compression/data/imagenet1k`. Th
 | VMamba upstream model and scan wheel | `vmamba-setup.log` | `ark-vmamba-setup` |
 | ViM upstream model and scan wheels | `vim-setup.log` | `ark-vim-setup` |
 
-See the [uv setup instructions](../../README.md#remote-setup) for the main `.venv`. If the standalone installer is unavailable on this host, `python3 scripts/a10_bootstrap_uv.py` installs the pinned official uv binary to `~/.local/bin` after verifying its wheel checksum. Use `uv` for all Python environment creation and dependency installation. The [baseline setup script](../../scripts/a10_baseline_env.sh) installs the published scan wheels for the matching PyTorch runtime and uses a separate `.venv-vim` for ViM. The viewer and TensorBoard services run in `ark-a10-progress` and `ark-tensorboard`.
+Use the host's installed `uv` for [the main `.venv`](../../README.md#remote-setup) and all dependency installation. The [baseline setup script](../../scripts/a10_baseline_env.sh) installs the published scan wheels for the matching PyTorch runtime and uses a separate `.venv-vim` for ViM. The viewer and TensorBoard services run in `ark-a10-progress` and `ark-tensorboard`.
 
 ## Follow-up experiments
 
