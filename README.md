@@ -4,13 +4,14 @@ Ark-Vision implements bidirectional Ark attention and a single-GPU benchmark for
 
 ## Remote setup
 
-Use Linux, Python 3.11, and a CUDA-enabled PyTorch and torchvision pair. This example uses the PyTorch 2.2 CUDA 12.1 build. Select a build compatible with the remote NVIDIA driver. [PyTorch installation matrix](https://pytorch.org/get-started/previous-versions/)
+On the Linux remote, use `uv` to manage Python and the virtual environments. The default environment uses Python 3.11 and PyTorch 2.2.2 with CUDA 12.1. Select a build compatible with the remote NVIDIA driver. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [PyTorch installation matrix](https://pytorch.org/get-started/previous-versions/)
 
 ```bash
-python3.11 -m venv .venv
+uv venv --python 3.11 .venv
 source .venv/bin/activate
-python -m pip install torch==2.2.2 torchvision==0.17.2 --index-url https://download.pytorch.org/whl/cu121
-python -m pip install -e .
+uv pip install --index https://download.pytorch.org/whl/cu121 \
+  'torch==2.2.2+cu121' 'torchvision==0.17.2+cu121'
+uv pip install -e .
 
 export IMAGENET_ROOT=/path/to/shared/imagenet-1k
 export COCO_ROOT=/path/to/shared/coco2017
@@ -49,29 +50,31 @@ Available backbones are `ark`, `convnext` (ConvNeXt v1), `vit` (ViT/16), `swin` 
 
 ### VMamba and ViM setup
 
-The two Mamba baselines load their authors’ model code and compiled scan kernels. Record both upstream commit hashes and the PyTorch, CUDA, and kernel versions with a benchmark campaign. Use separate environments for VMamba and ViM because they require different `mamba_ssm` implementations.
+The two Mamba baselines load their authors’ model code and compiled scan kernels. Use `.venv` for VMamba and `.venv-vim` for ViM because they require different `mamba_ssm` implementations. Run the CLI from the activated environment. For each benchmark campaign, record the upstream commit hashes, CUDA toolkit version, and installed packages from `uv pip freeze`.
 
 - **VMamba.** Use the standalone upstream `vmamba.py` and `mamba-ssm==2.2.4` with its compiled `selective_scan_cuda` extension. The upstream wheel example targets Python 3.10. For the Python 3.11 environment above, build against the installed PyTorch using the matching CUDA toolkit or use a wheel that matches Python, PyTorch, CUDA, and the C++ ABI. [VMamba setup](https://github.com/MzeroMiko/VMamba#-use-vmamba-with-only-one-file-and-in-fewest-steps-) · [Mamba v2.2.4](https://github.com/state-spaces/mamba/releases/tag/v2.2.4)
 
   ```bash
+  source .venv/bin/activate
   git clone https://github.com/MzeroMiko/VMamba.git ../VMamba
   export ARK_VMAMBA_ROOT="$PWD/../VMamba"
-  python -m pip install packaging ninja wheel fvcore einops
-  MAMBA_FORCE_BUILD=TRUE python -m pip install --no-build-isolation 'mamba-ssm==2.2.4'
+  uv pip install setuptools packaging ninja wheel fvcore einops
+  MAMBA_FORCE_BUILD=TRUE uv pip install --no-build-isolation 'mamba-ssm==2.2.4'
   ```
 
-- **ViM.** Create a fresh Python 3.11 environment with PyTorch 2.1.1, torchvision 0.16.1, and the CUDA 11.8 toolkit. Install Ark-Vision and build the bundled extensions from the ViM checkout. The bundled Mamba implementation supplies the bidirectional scan used by ViM. [ViM setup](https://github.com/hustvl/Vim#envs-for-pretraining)
+- **ViM.** Create a fresh Python 3.11 environment with PyTorch 2.1.1, torchvision 0.16.1, and the CUDA 11.8 toolkit. The bundled Mamba implementation supplies the bidirectional scan used by ViM. The setuptools pin preserves the build API used by PyTorch 2.1.1. [ViM setup](https://github.com/hustvl/Vim#envs-for-pretraining) · [PyTorch extension builder](https://github.com/pytorch/pytorch/blob/v2.1.1/torch/utils/cpp_extension.py#L26)
 
   ```bash
-  python3.11 -m venv ../ark-vim-env
-  source ../ark-vim-env/bin/activate
-  python -m pip install torch==2.1.1 torchvision==0.16.1 --index-url https://download.pytorch.org/whl/cu118
-  python -m pip install -e .
+  uv venv --python 3.11 .venv-vim
+  source .venv-vim/bin/activate
+  uv pip install --index https://download.pytorch.org/whl/cu118 \
+    'torch==2.1.1+cu118' 'torchvision==0.16.1+cu118'
+  uv pip install -e .
   git clone https://github.com/hustvl/Vim.git ../Vim
   export ARK_VIM_ROOT="$PWD/../Vim"
-  python -m pip install packaging ninja wheel einops 'transformers==4.35.2'
-  CAUSAL_CONV1D_FORCE_BUILD=TRUE python -m pip install --no-build-isolation "$ARK_VIM_ROOT/causal-conv1d"
-  MAMBA_FORCE_BUILD=TRUE python -m pip install --no-build-isolation "$ARK_VIM_ROOT/mamba-1p1p1"
+  uv pip install 'setuptools==69.5.1' packaging ninja wheel einops 'transformers==4.35.2'
+  CAUSAL_CONV1D_FORCE_BUILD=TRUE uv pip install --no-build-isolation "$ARK_VIM_ROOT/causal-conv1d"
+  MAMBA_FORCE_BUILD=TRUE uv pip install --no-build-isolation "$ARK_VIM_ROOT/mamba-1p1p1"
   ```
 
 ### Ark routing variants
