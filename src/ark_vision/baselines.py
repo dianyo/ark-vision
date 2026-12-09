@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import inspect
 import math
@@ -10,6 +11,7 @@ import sys
 from functools import cache
 from pathlib import Path
 from types import ModuleType
+from urllib.parse import urlsplit
 
 import timm
 import torch
@@ -22,12 +24,55 @@ _TIMM_MODELS = {
     "vit": "vit_{size}_patch16_224",
     "swin": "swin_{size}_patch4_window7_224",
 }
+_TIMM_PRETRAINED_MODELS = {
+    "convnext": "convnext_{size}.fb_in1k",
+    # DeiT uses the ViT architecture and has published ImageNet-1K-only weights at all three sizes.
+    "vit": "deit_{size}_patch16_224.fb_in1k",
+    "swin": "swin_{size}_patch4_window7_224.ms_in1k",
+}
 _VMAMBA_MODELS = {
     "tiny": "vmamba_tiny_s1l8",
     "small": "vmamba_small_s1l20",
     "base": "vmamba_base_s1l20",
 }
+_VMAMBA_RELEASE = "https://github.com/MzeroMiko/VMamba/releases/download/%23v2cls/"
+_VMAMBA_WEIGHTS = {
+    "tiny": "vssm1_tiny_0230s_ckpt_epoch_264.pth",
+    "small": "vssm1_small_0229s_ckpt_epoch_240.pth",
+    "base": "vssm1_base_0229s_ckpt_epoch_225.pth",
+}
 _VIM_WIDTHS = {"tiny": 192, "small": 384, "base": 768}
+_VIM_WEIGHTS = {
+    "tiny": (
+        "757b3e9ff444134ea9a44dcf4c61a252d4758807",
+        "vim_t_midclstok_76p1acc.pth",
+        "fedb1e60267f3bc7b2a8443f2ddead8d39e019d10247a87252162b3789801fd5",
+    ),
+    "small": (
+        "44c393461368b766fdc822619d0ad8af7dc887fa",
+        "vim_s_midclstok_80p5acc.pth",
+        "aae4583e2def6389b66cfaf292cfade47a873182a39adbec19ec55b730ea9fe3",
+    ),
+    "base": (
+        "7eb144c8b1eb2cfc1ebf26c3b95b540476e49a41",
+        "vim_b_midclstok_81p9acc.pth",
+        "647fbc0cd50187bf26e5c2e0a5c94b91523de3ff4ffe4337a0178c3421e08881",
+    ),
+}
+
+
+def _load_pinned_vim_weights(url: str, sha256: str):
+    cache_dir = Path(torch.hub.get_dir()) / "checkpoints"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir / Path(urlsplit(url).path).name
+    if not path.is_file():
+        torch.hub.download_url_to_file(url, str(path), hash_prefix=sha256)
+    with path.open("rb") as checkpoint:
+        if hashlib.file_digest(checkpoint, "sha256").hexdigest() != sha256:
+            raise ValueError(f"Published ViM checkpoint checksum mismatch: {path}")
+        checkpoint.seek(0)
+        # The author's pinned archive includes argparse.Namespace alongside its model tensors.
+        return torch.load(checkpoint, map_location="cpu", weights_only=False)["model"]
 
 
 def _checkout_file(variable: str, relative_file: str) -> Path:
@@ -88,6 +133,7 @@ class _Baseline(nn.Module):
         super().__init__()
         self.model = model
         self.feature_channels = feature_channels
+        self.pretrained_source: str | None = None
 
     def forward(self, images: Tensor) -> Tensor:
         return self.model(images)
@@ -109,13 +155,16 @@ class _Baseline(nn.Module):
 
 
 class _TimmBaseline(_Baseline):
-    def __init__(self, family: str, size: str, image_size: int, num_classes: int):
+    def __init__(self, family: str, size: str, image_size: int, num_classes: int, pretrained: bool):
         kwargs = {"img_size": image_size} if family in ("vit", "swin") else {}
+        model_name = (_TIMM_PRETRAINED_MODELS if pretrained else _TIMM_MODELS)[family].format(size=size)
         model = timm.create_model(
-            _TIMM_MODELS[family].format(size=size), pretrained=False, num_classes=num_classes, **kwargs
+            model_name, pretrained=pretrained, num_classes=num_classes, **kwargs
         )
         super().__init__(model, (model.num_features,))
         self.family = family
+        if pretrained:
+            self.pretrained_source = f"https://huggingface.co/timm/{model_name}"
 
     def forward_features(self, images: Tensor) -> tuple[Tensor, ...]:
         maps = self.model.forward_intermediates(images, indices=(-1,), norm=True, intermediates_only=True)
@@ -142,7 +191,7 @@ class _TimmBaseline(_Baseline):
 
 
 class _VMambaBaseline(_Baseline):
-    def __init__(self, size: str, num_classes: int):
+    def __init__(self, size: str, num_classes: int, pretrained: bool):
         source = _checkout_file("ARK_VMAMBA_ROOT", "vmamba.py")
         upstream = _load_upstream(source, "ark_vision._upstream_vmamba")
         if not upstream.WITH_SELECTIVESCAN_MAMBA:
@@ -153,6 +202,12 @@ class _VMambaBaseline(_Baseline):
             model.classifier.head = nn.Linear(model.num_features, num_classes) if num_classes else nn.Identity()
             model.classifier.head.apply(model._init_weights)
         super().__init__(model, (model.num_features,))
+        if pretrained:
+            self.pretrained_source = _VMAMBA_RELEASE + _VMAMBA_WEIGHTS[size]
+            checkpoint = torch.hub.load_state_dict_from_url(
+                self.pretrained_source, map_location="cpu", weights_only=True
+            )
+            self.model.load_state_dict(checkpoint["model"])
 
     def forward_features(self, images: Tensor) -> tuple[Tensor, ...]:
         x = self.model.patch_embed(images)
@@ -165,7 +220,7 @@ class _VMambaBaseline(_Baseline):
 
 
 class _ViMBaseline(_Baseline):
-    def __init__(self, size: str, image_size: int, num_classes: int):
+    def __init__(self, size: str, image_size: int, num_classes: int, pretrained: bool):
         source = _checkout_file("ARK_VIM_ROOT", "vim/models_mamba.py")
         upstream = _load_upstream(source, "ark_vision._upstream_vim")
         if "bimamba_type" not in inspect.signature(upstream.Mamba).parameters or upstream.rms_norm_fn is None:
@@ -193,6 +248,12 @@ class _ViMBaseline(_Baseline):
         )
         super().__init__(model, (model.num_features,))
         self.rms_norm = upstream.rms_norm_fn
+        if pretrained:
+            revision, filename, sha256 = _VIM_WEIGHTS[size]
+            self.pretrained_source = f"https://huggingface.co/hustvl/Vim-{size}-midclstok/resolve/{revision}/{filename}"
+            state = _load_pinned_vim_weights(self.pretrained_source, sha256)
+            _resize_absolute_position(state, "pos_embed", self.model.pos_embed, middle_token=True)
+            self.model.load_state_dict(state)
 
     def forward_features(self, images: Tensor) -> tuple[Tensor, ...]:
         # The published forward selects the class token after final RMSNorm.
@@ -219,7 +280,7 @@ class _ViMBaseline(_Baseline):
         _resize_absolute_position(state, prefix + "pos_embed", self.model.pos_embed, middle_token=True)
 
 
-def build_baseline(family: str, size: str, image_size: int, num_classes: int) -> nn.Module:
+def build_baseline(family: str, size: str, image_size: int, num_classes: int, pretrained: bool = False) -> nn.Module:
     """Build a baseline with native classification and a tuple of NCHW spatial maps."""
     if size not in _VIM_WIDTHS:
         raise ValueError(f"Unsupported backbone size {size!r}. Choose tiny, small, or base.")
@@ -227,10 +288,12 @@ def build_baseline(family: str, size: str, image_size: int, num_classes: int) ->
         raise ValueError("Image size must be at least 32 and a multiple of 32 for Swin or 16 for ViT/ViM.")
     if num_classes < 0:
         raise ValueError("Number of classes cannot be negative.")
+    if pretrained and num_classes != 1000:
+        raise ValueError("Published ImageNet-1K weights require the original 1000-class classifier.")
     if family in _TIMM_MODELS:
-        return _TimmBaseline(family, size, image_size, num_classes)
+        return _TimmBaseline(family, size, image_size, num_classes, pretrained)
     if family == "vmamba":
-        return _VMambaBaseline(size, num_classes)
+        return _VMambaBaseline(size, num_classes, pretrained)
     if family == "vim":
-        return _ViMBaseline(size, image_size, num_classes)
+        return _ViMBaseline(size, image_size, num_classes, pretrained)
     raise ValueError(f"Unknown baseline family {family!r}.")

@@ -70,11 +70,13 @@ def build_for_inference(args):
     checkpoint = read_checkpoint(args.checkpoint) if args.checkpoint else None
     base = experiment_from_dict(checkpoint["config"]) if checkpoint else read_config(args.config)
     cfg = config_overrides(base, args, checkpoint)
+    if args.pretrained and (checkpoint is not None or cfg.task != "classification"):
+        raise ValueError("--pretrained requires a classification config and a published external backbone.")
     if args.command == "evaluate" or getattr(args, "real_inputs", False):
         cfg.data.root = str(cfg.data_root().resolve())
     device, precision_context = device_and_precision(args.device, cfg.training.precision)
     seed_everything(cfg.training.seed)
-    backbone = build_backbone(cfg)
+    backbone = build_backbone(cfg, pretrained=args.pretrained)
     task = build_task(cfg, backbone)
     task.model.to(device).eval()
     if checkpoint:
@@ -95,6 +97,7 @@ def build_for_inference(args):
     record = metadata(cfg, task.model, device, run_id, commit)
     record.update(
         checkpoint=args.checkpoint.name if checkpoint else None,
+        pretrained_source=getattr(backbone, "pretrained_source", None),
         weights_epoch=checkpoint["epoch"] if checkpoint else None,
         init_run=checkpoint["init_run"] if checkpoint else None,
         backbone_params=sum(p.numel() for p in backbone.parameters()),
@@ -105,13 +108,18 @@ def build_for_inference(args):
 
 def evaluate(args):
     cfg, task, _, device, precision_context, output, record = build_for_inference(args)
-    loader = task.validation_loader()
+    if args.max_examples is not None:
+        if cfg.task != "classification" or args.max_examples < 1:
+            raise ValueError("--max-examples requires classification and a positive example count.")
+        loader = task.validation_loader(max_examples=args.max_examples)
+    else:
+        loader = task.validation_loader()
     metrics = task.evaluate(loader, device, precision_context)
     record.update(
         {f"val_{key}": value for key, value in metrics.items()},
         batch_size=cfg.training.batch_size,
         validation_examples=len(loader.dataset),
-        metric_source="evaluation",
+        metric_source="readiness_subset" if args.max_examples is not None else "evaluation",
     )
     path = output / f"evaluation-{uuid4().hex[:8]}.json"
     write_json(path, record)
@@ -176,7 +184,9 @@ def main():
         experiment_args(command)
         source = command.add_mutually_exclusive_group(required=True)
         source.add_argument("--checkpoint", type=Path)
-        source.add_argument("--config", type=Path, help="Build scratch weights using this config.")
+        source.add_argument("--config", type=Path, help="Build a model using this config.")
+        command.add_argument("--pretrained", action="store_true", help="Load published ImageNet weights.")
+    evaluation.add_argument("--max-examples", type=int, help="Use an evenly sampled validation subset.")
     timing.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 8])
     timing.add_argument("--warmup", type=int, default=20)
     timing.add_argument("--iterations", type=int, default=100)

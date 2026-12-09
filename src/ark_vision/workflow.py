@@ -21,12 +21,16 @@ from .config import experiment_from_dict
 MIB = 2**20
 
 
-def build_backbone(cfg):
+def build_backbone(cfg, *, pretrained=False):
     if cfg.model.family == "ark":
+        if pretrained:
+            raise ValueError("Published checkpoints are available for external backbones only.")
         return ArkVision(cfg.model, cfg.data.image_size, cfg.data.num_classes)
     from .baselines import build_baseline
 
-    return build_baseline(cfg.model.family, cfg.model.size, cfg.data.image_size, cfg.data.num_classes)
+    return build_baseline(
+        cfg.model.family, cfg.model.size, cfg.data.image_size, cfg.data.num_classes, pretrained=pretrained,
+    )
 
 
 def build_task(cfg, backbone):
@@ -182,7 +186,7 @@ def update_router_budget(backbone, model_cfg, retained):
 
 
 def train_epoch(task, backbone, loader, optimizer, scaler, cfg, device, precision_context,
-                writer, clock):
+                writer, clock, epoch):
     opts = cfg.training
     task.model.train()
     if isinstance(backbone, ArkVision):
@@ -229,12 +233,18 @@ def train_epoch(task, backbone, loader, optimizer, scaler, cfg, device, precisio
         group_retained.zero_()
         group_examples = 0
         clock["step"] += 1
-        if clock["step"] % opts.log_every == 0 or batch_index + 1 == len(loader):
+        if (batch_index + 1 == group_size or clock["step"] % opts.log_every == 0
+                or batch_index + 1 == len(loader)):
             values = (interval / interval_examples).tolist()
             writer.add_scalar("train/step_loss", values[0], clock["step"])
             writer.add_scalar("train/learning_rate", lr, clock["step"])
             if cfg.model.family == "ark":
                 writer.add_scalar("router/step_exact_fraction", values[-1], clock["step"])
+            rate = examples / max(1e-6, perf_counter() - started)
+            print(
+                f"Train epoch {epoch}/{opts.epochs} batch {batch_index + 1}/{len(loader)} "
+                f"loss={values[0]:.4f} lr={lr:.3g} images/s={rate:.1f}", flush=True,
+            )
             interval.zero_()
             interval_examples = 0
 
@@ -346,7 +356,7 @@ def train(cfg, device_name, init_from=None, resume=None):
         for epoch in range(first_epoch, cfg.training.epochs + 1):
             train_metrics = train_epoch(
                 task, backbone, train_loader, optimizer, scaler, cfg, device, precision_context,
-                writer, clock,
+                writer, clock, epoch,
             )
             quality = task.evaluate(val_loader, device, precision_context)
             record = {"epoch": epoch, **train_metrics, **{f"val_{key}": value for key, value in quality.items()}}

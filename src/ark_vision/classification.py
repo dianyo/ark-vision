@@ -4,7 +4,7 @@ import math
 
 import torch
 from torch.nn import functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from torchvision import transforms
 from torchvision.datasets import ImageFolder
 
@@ -21,7 +21,7 @@ class Classification:
         self.model = model
         self.class_to_idx = None
 
-    def _loader(self, train):
+    def _loader(self, train, max_examples=None):
         size = self.cfg.data.image_size
         interpolation = transforms.InterpolationMode.BICUBIC
         if train:
@@ -46,6 +46,10 @@ class Classification:
         if self.class_to_idx is not None and self.class_to_idx != dataset.class_to_idx:
             raise ValueError(f"Class indices in {split} differ from the training/checkpoint class map")
         self.class_to_idx = dataset.class_to_idx
+        if max_examples is not None and max_examples < len(dataset):
+            stride = len(dataset) / max_examples
+            indices = [int((index + 0.5) * stride) for index in range(max_examples)]
+            dataset = Subset(dataset, indices)
         return DataLoader(
             dataset, batch_size=self.cfg.training.batch_size, shuffle=train,
             num_workers=self.cfg.data.workers, pin_memory=True,
@@ -54,8 +58,8 @@ class Classification:
     def loaders(self):
         return self._loader(train=True), self.validation_loader()
 
-    def validation_loader(self):
-        return self._loader(train=False)
+    def validation_loader(self, max_examples=None):
+        return self._loader(train=False, max_examples=max_examples)
 
     def train_batch(self, batch, device):
         images, targets = (item.to(device, non_blocking=True) for item in batch)
@@ -74,7 +78,7 @@ class Classification:
         k = min(5, classes)
         loss_sum = torch.zeros((), device=device)
         correct = torch.zeros(2, dtype=torch.int64, device=device)
-        for images, targets in loader:
+        for batch_index, (images, targets) in enumerate(loader, start=1):
             images = images.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
             with precision_context():
@@ -83,6 +87,8 @@ class Classification:
             matches = logits.topk(k, dim=-1).indices.eq(targets.unsqueeze(-1))
             correct[0] += matches[:, 0].sum()
             correct[1] += matches.any(dim=-1).sum()
+            if batch_index == 1 or batch_index % 100 == 0 or batch_index == len(loader):
+                print(f"Validation batch {batch_index}/{len(loader)}", flush=True)
         count = len(loader.dataset)
         top1, topk = correct.tolist()
         metrics = {"loss": loss_sum.item() / count, "top1": top1 * 100 / count}
