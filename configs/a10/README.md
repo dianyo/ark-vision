@@ -1,70 +1,56 @@
-# A10 experiment plan
+# A10 ImageNet campaign
 
-These configs target the single A10 in the remote checkout at `~/ark-vision`. Runs write to `runs/a10`; the recipes use BF16 and seed 42. The commands below document the experiments for review.
+The campaign runs in `~/ark-vision` on one A10. It evaluates published checkpoints for the external backbones and trains Ark-Tiny. [ImageNet configuration](imagenet.toml) · [Campaign controller](../../scripts/a10_campaign.py)
 
-## Dataset and environment prerequisites
+| Stage | Jobs |
+| --- | --- |
+| Readiness | Ark backward and validation smoke check on CPU, published DeiT-Tiny validation on 128 images on CPU, Ark backward and validation smoke check in BF16 on the A10, then one full ImageNet epoch for Ark-Tiny. |
+| Backbone comparison | Full ImageNet validation for published Tiny checkpoints from DeiT (ViT), ConvNeXt, Swin, VMamba, and ViM. |
+| Ark routing comparison | Train each Ark-Tiny variant for 30 epochs. The variants are learned threshold at 10%, learned top-k at 10%, random top-k at 10%, full softmax, and full linear. |
+| Results | Export the ImageNet records to `runs/a10/comparison.csv`. |
 
-| Dataset | Config | Remote data |
+Ark training uses 224 × 224 inputs, BF16, and seed 42. It starts at microbatch 16 with 16 accumulation steps for an effective batch of 256. If the pilot needs a smaller microbatch, the routing runs use that batch size and preserve the effective batch. The top-k and random runs retain 20 exact keys per head at this resolution. The learned threshold run records its measured retention. Published baselines carry their checkpoint source in the evaluation results. Their scores reflect their published training recipes.
+
+## Follow progress
+
+Forward the loopback services over SSH from your laptop. Use the identity and SSH destination for your remote.
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -i /path/to/ssh-key \
+  -L 8765:127.0.0.1:8765 -L 6006:127.0.0.1:6006 ubuntu@REMOTE_HOST
+```
+
+- [Campaign progress](http://127.0.0.1:8765) shows the current stage, the commands already run, the latest logs, and progress within a running command.
+- [TensorBoard](http://127.0.0.1:6006) shows the Ark training curves. Look for the pilot in `runs/a10-readiness` and the longer runs in `runs/a10`.
+
+On the remote, you can watch the same campaign in a terminal or attach to the controller. Use `Ctrl-b`, then `d` to detach from tmux and leave it running.
+
+```bash
+cd ~/ark-vision
+python3 scripts/a10_progress.py --watch
+tmux attach -t ark-a10-campaign
+```
+
+The controller records state in `runs/a10/campaign/state.json` and writes one log per job in the same folder. It waits for the prerequisites and at least 15,360 MiB of free GPU memory by default. It retries pilot CUDA memory errors with a smaller microbatch down to four images. Other failures pause subsequent stages. After fixing the failure, restart the controller once its old session has exited. Completed jobs are skipped and interrupted training resumes from its last checkpoint when available.
+
+```bash
+tmux new-session -d -s ark-a10-campaign \
+  'cd "$HOME/ark-vision" && python3 -u scripts/a10_campaign.py'
+```
+
+## Restore and setup logs
+
+The shared ImageNet root is `~/dianyo-fs/vision-compression/data/imagenet1k`. The restore job reads the existing five training archives and one validation archive. The recovery helper checks the archive hashes and split counts, then writes extracted data to `~/vision-compression-active/imagenet1k`, which is the target of the shared split links.
+
+| Preparation | Log under `runs/a10/campaign/` | tmux session |
 | --- | --- | --- |
-| ImageNet-1K | `configs/a10/imagenet.toml` | `~/dianyo-fs/vision-compression/data/imagenet1k`. The five training archives and one validation archive are present. The split links need their local targets restored. |
-| ADE20K | `configs/a10/ade20k.toml` | `~/dianyo-fs/vision-compression/data/ade20k/ADEChallengeData2016`. Both splits are extracted. |
-| COCO 2017 | `configs/a10/coco.toml` | Set `COCO_ROOT` to a dataset root containing `train2017/`, `val2017/`, and both instance annotation files. |
+| ImageNet restoration | `restore.log` | `ark-imagenet-restore` |
+| uv and main PyTorch environment | `uv-setup.log` | `ark-uv-setup` |
+| VMamba upstream model and scan wheel | `vmamba-setup.log` | `ark-vmamba-setup` |
+| ViM upstream model and scan wheels | `vim-setup.log` | `ark-vim-setup` |
 
-Restore ImageNet from the existing archives when ready. This command uses the shared recovery helper, which verifies each archive hash and the split counts before making each split available. The output directory is on the host's local disk and matches the shared split links.
+See the [uv setup instructions](../../README.md#remote-setup) for the main `.venv`. If the standalone installer is unavailable on this host, `python3 scripts/a10_bootstrap_uv.py` installs the pinned official uv binary to `~/.local/bin` after verifying its wheel checksum. Use `uv` for all Python environment creation and dependency installation. The [baseline setup script](../../scripts/a10_baseline_env.sh) installs the published scan wheels for the matching PyTorch runtime and uses a separate `.venv-vim` for ViM. The viewer and TensorBoard services run in `ark-a10-progress` and `ark-tensorboard`.
 
-```bash
-shared="$HOME/dianyo-fs/vision-compression"
-imagenet="$shared/data/imagenet1k"
-python3 "$shared/cv-native-code-d0ac8b2/scripts/restore_cv_imagenet.py" \
-  --archives "$imagenet/downloads/hf-4603483700ee984ea9debe3ddbfdeae86f6489eb/data" \
-  --source-metadata "$imagenet/hf_source.json" \
-  --output "$HOME/vision-compression-active/imagenet1k" \
-  --splits train val
-```
+## Follow-up experiments
 
-Set up the [uv environments](../../README.md#remote-setup) before launching. The system CUDA toolkit is 13.0. VMamba and ViM use the CUDA toolkits matching their pinned PyTorch wheels when building the scan extensions. The shared project has a CUDA 12.1 toolkit candidate at `~/dianyo-fs/vision-compression/cv-native-code-d0ac8b2/.tools/cv-cuda121`. Check that it has the required headers and libraries before using it for VMamba. ViM needs a compatible CUDA 11.8 toolkit and its separate `.venv-vim`.
-
-## ImageNet-1K classification
-
-The Tiny runs use 224 × 224 inputs, microbatch 16, and 16 accumulation steps for an effective batch of 256. The one-epoch runs check readiness. Use 30 epochs for the comparison runs.
-
-| Stage | Model or routing variant | Runs |
-| --- | --- | ---: |
-| Readiness | Ark-Tiny learned 10%, ViT-Tiny | 2 |
-| Tiny backbone comparison | ConvNeXt-Tiny, ViT-Tiny, Swin-Tiny, VMamba-Tiny, ViM-Tiny | 5 |
-| Tiny routing comparison | Learned threshold 10%, learned top-k 10%, random top-k 10%, full softmax, full linear | 5 |
-| Scaling | The five external backbones and learned Ark at Small and Base, after a Tiny capacity check | 12 |
-
-The learned top-k and random top-k runs use 20 exact keys per head at 224 pixels. The learned threshold run targets 10% and reports its measured retention.
-
-```bash
-# Readiness runs
-ark-vision train --config configs/a10/imagenet.toml --epochs 1
-ark-vision train --config configs/a10/imagenet.toml --epochs 1 --backbone vit
-
-# Full Tiny comparison. Supply one listed backbone or router per invocation.
-ark-vision train --config configs/a10/imagenet.toml --backbone vit
-ark-vision train --config configs/a10/imagenet.toml --router learned_topk
-
-# Example scaling configuration preserving the effective batch.
-ark-vision train --config configs/a10/imagenet.toml --size small --batch-size 8 --accumulation 32
-```
-
-## Dense transfer
-
-Start with Ark-Tiny learned 10% and ViT-Tiny, each initialized from its own completed ImageNet comparison checkpoint. The dense configs use 384 × 384 inputs, microbatch 2, and four accumulation steps for an effective batch of 8.
-
-| Task | Models | Epochs | Runs |
-| --- | --- | ---: | ---: |
-| ADE20K semantic segmentation | Ark-Tiny, ViT-Tiny | 20 | 2 |
-| COCO box detection | Ark-Tiny, ViT-Tiny | 12 | 2 |
-
-```bash
-# Set ARK_BEST and VIT_BEST to the corresponding completed ImageNet best.pt paths.
-ark-vision train --config configs/a10/ade20k.toml --init-from "$ARK_BEST"
-ark-vision train --config configs/a10/ade20k.toml --backbone vit --init-from "$VIT_BEST"
-ark-vision train --config configs/a10/coco.toml --init-from "$ARK_BEST"
-ark-vision train --config configs/a10/coco.toml --backbone vit --init-from "$VIT_BEST"
-```
-
-After training, use `ark-vision benchmark --checkpoint PATH --real-inputs --batch-sizes 1 8` on the same A10 for each checkpoint. Export results with `ark-vision compare --runs-dir runs/a10 --output runs/a10/comparison.csv`.
+[ADE20K](ade20k.toml) and [COCO](coco.toml) remain available for a separate dense transfer campaign. Their A10 configs use 384 × 384 inputs and an effective batch of 8. ADE20K is extracted at `~/dianyo-fs/vision-compression/data/ade20k/ADEChallengeData2016`. COCO requires `COCO_ROOT` with `train2017/`, `val2017/`, and both instance annotation files. Small and Base scaling can follow the Tiny comparison.
