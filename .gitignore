@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv*/
+build/
+dist/
+runs/
+data/
+third_party/
+*.pt
+*.pth
