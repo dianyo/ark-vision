@@ -1,0 +1,261 @@
+"""Run the staged single-A10 ImageNet experiment campaign from the checkout."""
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = Path.home() / "dianyo-fs/vision-compression/data/imagenet1k"
+CONFIG = "configs/a10/imagenet.toml"
+MAIN = ".venv/bin/ark-vision"
+VIM = ".venv-vim/bin/ark-vision"
+PREPARATION = (
+    ("restore", "Restore ImageNet-1K from shared archives"),
+    ("uv-setup", "Install uv and the main PyTorch environment"),
+    ("vmamba-setup", "Prepare upstream VMamba CUDA wheels"),
+    ("vim-setup", "Prepare upstream ViM CUDA wheels"),
+)
+
+
+@dataclass(frozen=True)
+class Job:
+    id: str
+    title: str
+    stage: str
+    command: tuple[str, ...]
+    gpu: bool = True
+    epochs: int | None = None
+    environment: str | None = None
+
+
+def experiment_plan():
+    readiness = "Readiness"
+    evaluation = (MAIN, "evaluate", "--config", CONFIG, "--pretrained")
+    training = (MAIN, "train", "--config", CONFIG)
+    smoke = (".venv/bin/python", "-u", "scripts/a10_readiness.py")
+    yield Job("ark-cpu-check", "Ark backward and validation smoke check", readiness, smoke, gpu=False)
+    yield Job(
+        "vit-cpu-check", "Published ViT validation smoke check", readiness,
+        (*evaluation, "--backbone", "vit", "--device", "cpu", "--precision", "fp32",
+         "--batch-size", "8", "--max-examples", "128", "--output-dir", "runs/a10-readiness"),
+        gpu=False,
+    )
+    yield Job("ark-gpu-check", "Ark BF16 backward and validation smoke check", readiness,
+              (*smoke, "--device", "cuda"))
+    yield Job("ark-pilot", "Ark-Tiny one-epoch ImageNet run", readiness,
+              (*training, "--epochs", "1", "--output-dir", "runs/a10-readiness"), epochs=1)
+    for model in ("vit", "convnext", "swin", "vmamba", "vim"):
+        command = (VIM, *evaluation[1:]) if model == "vim" else evaluation
+        yield Job(model, f"Published {model} Tiny validation", "Backbone comparison",
+                  (*command, "--backbone", model), environment=model if model in {"vmamba", "vim"} else None)
+    for router in ("learned", "learned_topk", "random", "softmax", "linear"):
+        yield Job(f"ark-{router}", f"Ark-Tiny {router}", "Ark routing comparison",
+                  (*training, "--router", router), epochs=30)
+    yield Job(
+        "compare", "Export the ImageNet results", "Results",
+        (MAIN, "compare", "--runs-dir", "runs/a10", "--output", "runs/a10/comparison.csv"), gpu=False,
+    )
+
+
+def timestamp():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def gpu_free_mib():
+    try:
+        result = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            text=True, timeout=10,
+        )
+        return int(result.splitlines()[0])
+    except (OSError, IndexError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+class Campaign:
+    def __init__(self, directory, free_mib):
+        self.directory = directory
+        self.free_mib = free_mib
+        self.jobs = list(experiment_plan())
+        self.path = directory / "state.json"
+        previous = {}
+        if self.path.is_file():
+            previous = {item["id"]: item for item in json.loads(self.path.read_text())["items"]}
+        self.items = {}
+        for name, title in PREPARATION:
+            self.items[name] = previous.get(
+                name, {"id": name, "title": title, "stage": "Preparation", "status": "waiting", "log": f"{name}.log"},
+            )
+        for job in self.jobs:
+            self.items[job.id] = previous.get(job.id, {
+                "id": job.id, "title": job.title, "stage": job.stage, "status": "queued",
+                "command": list(job.command), "log": f"{job.id}.log", "epochs": job.epochs,
+            })
+
+    def publish(self, notice):
+        state = {
+            "campaign": "Ark-Vision ImageNet-1K on A10",
+            "updated_at": timestamp(),
+            "notice": notice,
+            "items": list(self.items.values()),
+        }
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state, indent=2) + "\n")
+        temporary.replace(self.path)
+
+    def preparation(self):
+        for key, _ in PREPARATION:
+            item = self.items[key]
+            exit_file = self.directory / f"{key}.exit"
+            log = self.directory / f"{key}.log"
+            if exit_file.is_file():
+                code = int(exit_file.read_text().strip())
+                item["status"] = "complete" if code == 0 else "failed"
+                item.setdefault("finished_at", timestamp())
+                item["note"] = "Verified" if code == 0 else f"Exited with status {code}. See the log."
+            elif log.is_file():
+                item["status"] = "running"
+                item.setdefault("started_at", timestamp())
+                item.pop("finished_at", None)
+                item.pop("note", None)
+                script_path = (self.directory / f"{key}.sh").relative_to(ROOT)
+                item["command"] = ["bash", str(script_path)]
+
+    def wait_for(self, job):
+        item = self.items[job.id]
+        needed = ["uv-setup"]
+        if job.environment:
+            needed.append(f"{job.environment}-setup")
+        if job.epochs:
+            needed.append("restore")
+        while True:
+            self.preparation()
+            failure = next((key for key in needed if self.items[key]["status"] == "failed"), None)
+            if failure:
+                item.update(status="blocked", note=f"{self.items[failure]['title']} failed.")
+                self.publish(item["note"])
+                return False
+            if any(self.items[key]["status"] != "complete" for key in needed):
+                note = "Waiting for " + ", ".join(self.items[key]["title"] for key in needed
+                                                 if self.items[key]["status"] != "complete")
+            elif job.id != "compare" and not (DATA / "val").is_dir():
+                if self.items["restore"]["status"] == "failed":
+                    item.update(status="blocked", note="ImageNet validation restoration failed.")
+                    self.publish(item["note"])
+                    return False
+                note = "Waiting for the restored ImageNet validation split."
+            elif job.gpu and ((free := gpu_free_mib()) is None or free < self.free_mib):
+                current = "unknown" if free is None else f"{free:,} MiB"
+                note = f"A10 free memory is {current}. Waiting for at least {self.free_mib:,} MiB."
+            else:
+                return True
+            item.update(status="waiting", note=note)
+            self.publish(note)
+            time.sleep(20)
+
+    @staticmethod
+    def environment(job):
+        env = os.environ.copy()
+        env.update(PYTHONUNBUFFERED="1", OMP_NUM_THREADS="4", MKL_NUM_THREADS="4")
+        if job.environment == "vmamba":
+            env["ARK_VMAMBA_ROOT"] = str(ROOT / "third_party/VMamba")
+        if job.environment == "vim":
+            vim_root = ROOT / "third_party/Vim"
+            env["ARK_VIM_ROOT"] = str(vim_root)
+            upstream_mamba = str(vim_root / "mamba-1p1p1")
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, (upstream_mamba, env.get("PYTHONPATH"))))
+        return env
+
+    @staticmethod
+    def resume_checkpoint(log_path):
+        if not log_path.exists():
+            return None
+        for line in reversed(log_path.read_text(errors="replace").splitlines()):
+            if line.startswith("Run directory: "):
+                folder = (ROOT / line.removeprefix("Run directory: ")).resolve()
+                if folder.is_relative_to(ROOT / "runs") and (folder / "last.pt").is_file():
+                    return folder / "last.pt"
+                return None
+        return None
+
+    def run(self, job):
+        item = self.items[job.id]
+        log_path = self.directory / item["log"]
+        command = list(item["command"])
+        if "train" in command:
+            if "--resume" in command:
+                command = command[:command.index("--resume")]
+            checkpoint = self.resume_checkpoint(log_path)
+            if checkpoint:
+                command += ["--resume", str(checkpoint.relative_to(ROOT))]
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(f"\n[{timestamp()}] $ {shlex.join(command)}\n")
+            log.flush()
+            item.update(command=command, status="running", started_at=timestamp(), note=None)
+            item.pop("finished_at", None)
+            self.publish(f"{job.stage} · {job.title}")
+            try:
+                process = subprocess.Popen(
+                    command, cwd=ROOT, env=self.environment(job), stdout=log, stderr=subprocess.STDOUT,
+                )
+                try:
+                    while True:
+                        try:
+                            code = process.wait(timeout=15)
+                            break
+                        except subprocess.TimeoutExpired:
+                            self.preparation()
+                            self.publish(f"{job.stage} · {job.title}")
+                except KeyboardInterrupt:
+                    if process.poll() is None:
+                        process.terminate()
+                    process.wait()
+                    code = 130
+            except OSError as error:
+                log.write(f"{error}\n")
+                code = 127
+            log.write(f"[{timestamp()}] Exit status {code}\n")
+        item.update(status="complete" if code == 0 else "failed", finished_at=timestamp())
+        if code:
+            item["note"] = f"Exit status {code}. Subsequent stages are paused."
+        self.preparation()
+        self.publish(f"{job.title} · {item['status']}")
+        return code == 0
+
+    def execute(self):
+        for job in self.jobs:
+            if self.items[job.id]["status"] == "complete":
+                continue
+            if not self.wait_for(job) or not self.run(job):
+                return 1
+        self.publish("All ImageNet stages completed. See runs/a10/comparison.csv.")
+        return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--campaign-dir", type=Path, default=Path("runs/a10/campaign"))
+    parser.add_argument("--min-free-mib", type=int, default=15360)
+    args = parser.parse_args()
+    directory = (ROOT / args.campaign_dir).resolve()
+    if not directory.is_relative_to(ROOT / "runs"):
+        parser.error("The campaign directory must be inside runs/.")
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "controller.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.exit(1, "A campaign controller is already running.\n")
+        return Campaign(directory, args.min_free_mib).execute()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
