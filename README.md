@@ -4,6 +4,8 @@ Ark-Vision implements bidirectional Ark attention and a single-GPU benchmark for
 
 ## Remote setup
 
+The [A10 experiment plan](configs/a10/README.md) records the shared dataset paths, readiness checks, and comparison configs for the current remote.
+
 On the Linux remote, use `uv` to manage Python and the virtual environments. The default environment uses Python 3.11 and PyTorch 2.2.2 with CUDA 12.1. Select a build compatible with the remote NVIDIA driver. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [PyTorch installation matrix](https://pytorch.org/get-started/previous-versions/)
 
 ```bash

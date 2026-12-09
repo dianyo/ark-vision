@@ -1,0 +1,23 @@
+task = "detection"
+output_dir = "runs/a10"
+
+[data]
+root = "${COCO_ROOT}"
+image_size = 384
+num_classes = 1000
+workers = 8
+
+[model]
+family = "ark"
+size = "tiny"
+router = "learned"
+exact_ratio = 0.10
+
+[training]
+epochs = 12
+batch_size = 2
+accumulation = 4
+precision = "bf16"
+seed = 42
+lr = 0.0001
+warmup_epochs = 1

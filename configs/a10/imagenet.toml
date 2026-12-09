@@ -1,0 +1,23 @@
+task = "classification"
+output_dir = "runs/a10"
+
+[data]
+root = "${HOME}/dianyo-fs/vision-compression/data/imagenet1k"
+image_size = 224
+num_classes = 1000
+workers = 8
+
+[model]
+family = "ark"
+size = "tiny"
+router = "learned"
+exact_ratio = 0.10
+
+[training]
+epochs = 30
+batch_size = 16
+accumulation = 16
+precision = "bf16"
+seed = 42
+lr = 0.0005
+warmup_epochs = 5
