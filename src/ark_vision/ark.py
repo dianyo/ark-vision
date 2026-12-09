@@ -41,8 +41,9 @@ class ArkAttention(nn.Module):
         self.head_dim = dim // heads
         self.cfg = cfg
         self.qkv = nn.Linear(dim, 3 * dim)
-        self.query_norm = RMSNorm(self.head_dim)
-        self.key_norm = RMSNorm(self.head_dim)
+        if cfg.router != "linear":
+            self.query_norm = RMSNorm(self.head_dim)
+            self.key_norm = RMSNorm(self.head_dim)
         self.output_norm = RMSNorm(self.head_dim)
         self.gate = nn.Linear(dim, dim)
         self.projection = nn.Linear(dim, dim)
@@ -118,8 +119,8 @@ class ArkAttention(nn.Module):
         batch, tokens, dim = x.shape
         q, k, v = (self.qkv(x).reshape(batch, tokens, 3, self.heads, self.head_dim)
                    .permute(2, 0, 3, 1, 4).unbind())
-        q_exact, k_exact = self.query_norm(q), self.key_norm(k)
         mode = self.cfg.router
+        q_exact, k_exact = (q, k) if mode == "linear" else (self.query_norm(q), self.key_norm(k))
         routing = None
         if mode == "softmax":
             out = F.scaled_dot_product_attention(q_exact, k_exact, v)
@@ -136,12 +137,7 @@ class ArkAttention(nn.Module):
             if mode != "linear":
                 count = min(tokens - 1, max(1, round(tokens * self.cfg.exact_ratio)))
                 if mode == "random":
-                    # The validation assignment is seeded and independent of batch order.
                     scores = torch.rand((batch, self.heads, tokens), device=x.device)
-                    if not self.training:
-                        generator = torch.Generator(device=x.device).manual_seed(0)
-                        scores = torch.rand((1, self.heads, tokens), device=x.device,
-                                            generator=generator).expand(batch, -1, -1)
                 else:
                     scores = self.router(x.detach()).transpose(-2, -1).float()
 
@@ -222,6 +218,22 @@ class ArkVision(nn.Module):
     def forward(self, images):
         (features,) = self.forward_features(images)
         return self.head(features.mean(dim=(-2, -1)))
+
+    def remove_classifier(self):
+        self.head = nn.Identity()
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        key = prefix + "position"
+        position = state_dict.get(key)
+        if position is not None and position.shape[-2:] != self.position.shape[-2:]:
+            state_dict[key] = F.interpolate(
+                position.float(), size=self.position.shape[-2:], mode="bicubic", align_corners=False,
+            ).to(position.dtype)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs,
+        )
 
     def take_routing_stats(self):
         routing, self._routing = self._routing, []
