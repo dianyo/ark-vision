@@ -1,0 +1,21 @@
+task = "classification"
+
+[data]
+root = "${IMAGENET_ROOT}"
+image_size = 224
+num_classes = 1000
+workers = 8
+
+[model]
+family = "ark"
+size = "tiny"
+router = "learned"
+exact_ratio = 0.10
+
+[training]
+epochs = 30
+batch_size = 32
+accumulation = 8
+precision = "bf16"
+lr = 0.0005
+warmup_epochs = 5
