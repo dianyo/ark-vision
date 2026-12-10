@@ -156,6 +156,22 @@ def set_learning_rate(optimizer, cfg, step, total_updates, warmup_updates):
     return lr
 
 
+def build_optimizer(model, cfg):
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if (param.ndim <= 1 or getattr(param, "_no_weight_decay", False)
+                or name.rsplit(".", 1)[-1] in {"position", "pos_embed", "cls_token", "relative_position_bias_table"}):
+            no_decay.append(param)
+        else:
+            decay.append(param)
+    return torch.optim.AdamW(
+        [{"params": decay}, {"params": no_decay, "weight_decay": 0.0}],
+        lr=cfg.lr, weight_decay=cfg.weight_decay,
+    )
+
+
 def router_objective(backbone, cfg, task_loss):
     if not isinstance(backbone, ArkVision):
         return task_loss.new_zeros(4)
@@ -278,19 +294,7 @@ def train(cfg, device_name, init_from=None, resume=None):
     init_run = initialize_backbone(backbone, cfg, init_from) if init_from else None
     task = build_task(cfg, backbone)
     task.model.to(device)
-    decay, no_decay = [], []
-    for name, param in task.model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if (param.ndim <= 1 or getattr(param, "_no_weight_decay", False)
-                or name.rsplit(".", 1)[-1] in {"position", "pos_embed", "cls_token", "relative_position_bias_table"}):
-            no_decay.append(param)
-        else:
-            decay.append(param)
-    optimizer = torch.optim.AdamW(
-        [{"params": decay}, {"params": no_decay, "weight_decay": 0.0}],
-        lr=cfg.training.lr, weight_decay=cfg.training.weight_decay,
-    )
+    optimizer = build_optimizer(task.model, cfg.training)
     scaler = torch.cuda.amp.GradScaler(enabled=cfg.training.precision == "fp16")
     checkpoint = read_checkpoint(resume) if resume else None
 
