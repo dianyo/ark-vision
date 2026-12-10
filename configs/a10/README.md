@@ -6,10 +6,11 @@ The campaign runs in `~/ark-vision` on one A10. It evaluates published checkpoin
 | --- | --- |
 | Readiness | Ark backward and validation smoke check on CPU, published DeiT-Tiny validation on 128 images on CPU, Ark backward and validation smoke check in BF16 on the A10, then one full ImageNet epoch for Ark-Tiny. |
 | Backbone comparison | Full ImageNet validation for published Tiny checkpoints from DeiT (ViT), ConvNeXt, Swin, VMamba, and ViM. |
-| Ark-Tiny PoC | Train Ark-Tiny for 30 epochs with learned threshold routing and a 10% exact-key target. |
+| Batch size tuning | Time real ImageNet training batches in BF16 with one optimizer update per batch. Select the fastest stable batch size. |
+| Ark-Tiny PoC | Start a fresh 30-epoch Ark-Tiny run at the selected batch size with learned threshold routing and a 10% exact-key target. |
 | Results | Export the ImageNet records to `runs/a10/comparison.csv`. |
 
-Ark training uses 224 × 224 inputs, BF16, and seed 42. It starts at microbatch 16 with 16 accumulation steps for an effective batch of 256. If the pilot needs a smaller microbatch, the full PoC inherits that batch size and preserves the effective batch. The learned threshold run records its measured retention. Published baselines carry their checkpoint source in the evaluation results. Their scores reflect their published training recipes.
+Ark training uses 224 × 224 inputs, BF16, and seed 42. The fresh run uses one optimizer update per batch. Its TensorBoard events and checkpoints go to `runs/a10/poc-no-accum`, and the batch sweep writes `runs/a10/campaign/batch-sweep.json`. The learned threshold run records its measured retention. Published baselines carry their checkpoint source in the evaluation results. Their scores reflect their published training recipes.
 
 ## Follow progress
 
@@ -21,7 +22,7 @@ ssh -N -o ExitOnForwardFailure=yes -i /path/to/ssh-key \
 ```
 
 - [Campaign progress](http://127.0.0.1:8765) shows the current stage, the commands already run, the latest logs, and progress within a running command.
-- [TensorBoard](http://127.0.0.1:6006) shows the Ark training curves. Look for the pilot in `runs/a10-readiness` and the longer runs in `runs/a10`.
+- [TensorBoard](http://127.0.0.1:6006) shows the Ark training curves. The pilot is in `runs/a10-readiness` and the fresh PoC is in `runs/a10/poc-no-accum`.
 
 On the remote, you can watch the same campaign in a terminal or attach to the controller. Use `Ctrl-b`, then `d` to detach from tmux and leave it running.
 

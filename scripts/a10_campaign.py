@@ -17,6 +17,9 @@ DATA = Path.home() / "dianyo-fs/vision-compression/data/imagenet1k"
 CONFIG = "configs/a10/imagenet.toml"
 MAIN = ".venv/bin/ark-vision"
 VIM = ".venv-vim/bin/ark-vision"
+ARCHIVED_LEARNED = "ark-learned"
+BATCH_SWEEP = "batch-sweep"
+TUNED_LEARNED = "ark-learned-no-accum"
 PREPARATION = (
     ("restore", "Restore ImageNet-1K from shared archives"),
     ("uv-setup", "Install uv and the main PyTorch environment"),
@@ -56,8 +59,15 @@ def experiment_plan():
         command = (VIM, *evaluation[1:]) if model == "vim" else evaluation
         yield Job(model, f"Published {model} Tiny validation", "Backbone comparison",
                   (*command, "--backbone", model), environment=model if model in {"vmamba", "vim"} else None)
-    yield Job("ark-learned", "Ark-Tiny learned threshold", "Ark-Tiny PoC",
-              (*training, "--router", "learned"), epochs=30)
+    yield Job(
+        BATCH_SWEEP, "Measure Ark-Tiny batch sizes without accumulation", "Batch size tuning",
+        (".venv/bin/python", "-u", "scripts/a10_batch_sweep.py", "--config", CONFIG),
+    )
+    yield Job(
+        TUNED_LEARNED, "Ark-Tiny learned threshold without accumulation", "Ark-Tiny PoC",
+        (*training, "--router", "learned", "--epochs", "30", "--output-dir", "runs/a10/poc-no-accum"),
+        epochs=30,
+    )
     yield Job(
         "compare", "Export the ImageNet results", "Results",
         (MAIN, "compare", "--runs-dir", "runs/a10", "--output", "runs/a10/comparison.csv"), gpu=False,
@@ -85,6 +95,7 @@ class Campaign:
         self.free_mib = free_mib
         self.jobs = list(experiment_plan())
         self.path = directory / "state.json"
+        self.sweep_report = directory / "batch-sweep.json"
         previous = {}
         if self.path.is_file():
             previous = {item["id"]: item for item in json.loads(self.path.read_text())["items"]}
@@ -94,11 +105,32 @@ class Campaign:
                 name, {"id": name, "title": title, "stage": "Preparation", "status": "waiting", "log": f"{name}.log"},
             )
         for job in self.jobs:
+            if job.id == BATCH_SWEEP:
+                self.archive_learned_run(previous)
             item = previous.get(job.id, {
                 "id": job.id, "status": "queued",
                 "command": list(job.command), "log": f"{job.id}.log", "epochs": job.epochs,
             })
+            if (job.id == "compare" and item["status"] == "complete"
+                    and previous.get(TUNED_LEARNED, {}).get("status") != "complete"):
+                item = {"id": job.id, "status": "queued", "command": list(job.command), "log": f"{job.id}.log"}
             self.items[job.id] = {**item, "title": job.title, "stage": job.stage}
+
+    def archive_learned_run(self, previous):
+        logfile = f"{ARCHIVED_LEARNED}.log"
+        archived = previous.get(ARCHIVED_LEARNED)
+        if archived is None and not (self.directory / logfile).is_file():
+            return
+        item = dict(archived or {"id": ARCHIVED_LEARNED, "log": logfile, "epochs": 30})
+        if item.get("status") != "suspended":
+            item["note"] = "Suspended when the campaign switched to training without gradient accumulation."
+        item.update(
+            title="Ark-Tiny learned threshold with gradient accumulation",
+            stage="Prior run",
+            status="suspended",
+        )
+        item.setdefault("finished_at", timestamp())
+        self.items[ARCHIVED_LEARNED] = item
 
     def publish(self, notice):
         state = {
@@ -134,7 +166,8 @@ class Campaign:
         needed = ["uv-setup"]
         if job.environment:
             needed.append(f"{job.environment}-setup")
-        if job.epochs:
+        needs_train_split = job.epochs is not None or job.id == BATCH_SWEEP
+        if needs_train_split:
             needed.append("restore")
         while True:
             self.preparation()
@@ -152,6 +185,8 @@ class Campaign:
                     self.publish(item["note"])
                     return False
                 note = "Waiting for the restored ImageNet validation split."
+            elif needs_train_split and not (DATA / "train").is_dir():
+                note = "Waiting for the restored ImageNet training split."
             elif job.gpu and ((free := gpu_free_mib()) is None or free < self.free_mib):
                 current = "unknown" if free is None else f"{free:,} MiB"
                 note = f"A10 free memory is {current}. Waiting for at least {self.free_mib:,} MiB."
@@ -186,6 +221,44 @@ class Campaign:
                 return None
         return None
 
+    def selected_batch_size(self):
+        result = json.loads(self.sweep_report.read_text())
+        if not isinstance(result, dict) or result.get("status") != "complete":
+            raise ValueError(f"The batch sweep did not finish successfully. See {self.sweep_report}.")
+        size = result.get("selected_batch_size")
+        if type(size) is not int or size < 1:
+            raise ValueError(f"Expected a positive integer selected_batch_size in {self.sweep_report}.")
+        return size
+
+    def configure_batch_command(self, job):
+        item = self.items[job.id]
+        if job.id == BATCH_SWEEP:
+            reference = self.resume_checkpoint(self.directory / f"{ARCHIVED_LEARNED}.log")
+            if reference is None:
+                reference = self.resume_checkpoint(self.directory / "ark-pilot.log")
+            if reference is None:
+                item.update(status="blocked", note="Batch tuning needs a checkpoint from the suspended run or pilot.")
+                self.publish(item["note"])
+                return False
+            item["command"] = [
+                *job.command, "--reference-checkpoint", str(reference.relative_to(ROOT)),
+                "--output", str(self.sweep_report.relative_to(ROOT)),
+            ]
+        elif job.id == TUNED_LEARNED:
+            try:
+                size = self.selected_batch_size()
+                previous_command = item["command"]
+                if "--batch-size" in previous_command:
+                    previous_size = previous_command[previous_command.index("--batch-size") + 1]
+                    if previous_size != str(size) and self.resume_checkpoint(self.directory / item["log"]):
+                        raise ValueError(f"The new run's checkpoint uses batch {previous_size}. The sweep reports {size}.")
+            except (OSError, ValueError) as error:
+                item.update(status="blocked", note=f"Cannot select the training batch. {error}")
+                self.publish(item["note"])
+                return False
+            item["command"] = [*job.command, "--batch-size", str(size), "--accumulation", "1"]
+        return True
+
     def run(self, job):
         item = self.items[job.id]
         log_path = self.directory / item["log"]
@@ -196,6 +269,7 @@ class Campaign:
             checkpoint = self.resume_checkpoint(log_path)
             if checkpoint:
                 command += ["--resume", str(checkpoint.relative_to(ROOT))]
+        note = None
         with log_path.open("a", encoding="utf-8") as log:
             log.write(f"\n[{timestamp()}] $ {shlex.join(command)}\n")
             log.flush()
@@ -222,8 +296,16 @@ class Campaign:
             except OSError as error:
                 log.write(f"{error}\n")
                 code = 127
+            if code == 0 and job.id == BATCH_SWEEP:
+                try:
+                    size = self.selected_batch_size()
+                except (OSError, ValueError) as error:
+                    log.write(f"Invalid batch sweep result. {error}\n")
+                    code = 1
+                else:
+                    note = f"Selected batch {size} without gradient accumulation. Results in batch-sweep.json."
             log.write(f"[{timestamp()}] Exit status {code}\n")
-        item.update(status="complete" if code == 0 else "failed", finished_at=timestamp())
+        item.update(status="complete" if code == 0 else "failed", finished_at=timestamp(), note=note)
         if code:
             item["note"] = f"Exit status {code}. Subsequent stages are paused."
         self.preparation()
@@ -260,10 +342,8 @@ class Campaign:
         for job in self.jobs:
             if self.items[job.id]["status"] == "complete":
                 continue
-            if job.id == "ark-learned" and "--batch-size" not in self.items[job.id]["command"]:
-                pilot = self.items["ark-pilot"]["command"]
-                if "--batch-size" in pilot:
-                    self.items[job.id]["command"] += pilot[pilot.index("--batch-size"):][:4]
+            if not self.configure_batch_command(job):
+                return 1
             while self.wait_for(job):
                 if self.run(job):
                     break
