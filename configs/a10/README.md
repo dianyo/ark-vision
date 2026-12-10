@@ -6,10 +6,10 @@ The campaign runs in `~/ark-vision` on one A10. It evaluates published checkpoin
 | --- | --- |
 | Readiness | Ark backward and validation smoke check on CPU, published DeiT-Tiny validation on 128 images on CPU, Ark backward and validation smoke check in BF16 on the A10, then one full ImageNet epoch for Ark-Tiny. |
 | Backbone comparison | Full ImageNet validation for published Tiny checkpoints from DeiT (ViT), ConvNeXt, Swin, VMamba, and ViM. |
-| Ark routing comparison | Train each Ark-Tiny variant for 30 epochs. The variants are learned threshold at 10%, learned top-k at 10%, random top-k at 10%, full softmax, and full linear. |
+| Ark-Tiny PoC | Train Ark-Tiny for 30 epochs with learned threshold routing and a 10% exact-key target. |
 | Results | Export the ImageNet records to `runs/a10/comparison.csv`. |
 
-Ark training uses 224 × 224 inputs, BF16, and seed 42. It starts at microbatch 16 with 16 accumulation steps for an effective batch of 256. If the pilot needs a smaller microbatch, the routing runs use that batch size and preserve the effective batch. The top-k and random runs retain 20 exact keys per head at this resolution. The learned threshold run records its measured retention. Published baselines carry their checkpoint source in the evaluation results. Their scores reflect their published training recipes.
+Ark training uses 224 × 224 inputs, BF16, and seed 42. It starts at microbatch 16 with 16 accumulation steps for an effective batch of 256. If the pilot needs a smaller microbatch, the full PoC inherits that batch size and preserves the effective batch. The learned threshold run records its measured retention. Published baselines carry their checkpoint source in the evaluation results. Their scores reflect their published training recipes.
 
 ## Follow progress
 

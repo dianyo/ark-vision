@@ -56,9 +56,8 @@ def experiment_plan():
         command = (VIM, *evaluation[1:]) if model == "vim" else evaluation
         yield Job(model, f"Published {model} Tiny validation", "Backbone comparison",
                   (*command, "--backbone", model), environment=model if model in {"vmamba", "vim"} else None)
-    for router in ("learned", "learned_topk", "random", "softmax", "linear"):
-        yield Job(f"ark-{router}", f"Ark-Tiny {router}", "Ark routing comparison",
-                  (*training, "--router", router), epochs=30)
+    yield Job("ark-learned", "Ark-Tiny learned threshold", "Ark-Tiny PoC",
+              (*training, "--router", "learned"), epochs=30)
     yield Job(
         "compare", "Export the ImageNet results", "Results",
         (MAIN, "compare", "--runs-dir", "runs/a10", "--output", "runs/a10/comparison.csv"), gpu=False,
@@ -95,10 +94,11 @@ class Campaign:
                 name, {"id": name, "title": title, "stage": "Preparation", "status": "waiting", "log": f"{name}.log"},
             )
         for job in self.jobs:
-            self.items[job.id] = previous.get(job.id, {
-                "id": job.id, "title": job.title, "stage": job.stage, "status": "queued",
+            item = previous.get(job.id, {
+                "id": job.id, "status": "queued",
                 "command": list(job.command), "log": f"{job.id}.log", "epochs": job.epochs,
             })
+            self.items[job.id] = {**item, "title": job.title, "stage": job.stage}
 
     def publish(self, notice):
         state = {
@@ -260,7 +260,7 @@ class Campaign:
         for job in self.jobs:
             if self.items[job.id]["status"] == "complete":
                 continue
-            if job.stage == "Ark routing comparison" and "--batch-size" not in self.items[job.id]["command"]:
+            if job.id == "ark-learned" and "--batch-size" not in self.items[job.id]["command"]:
                 pilot = self.items["ark-pilot"]["command"]
                 if "--batch-size" in pilot:
                     self.items[job.id]["command"] += pilot[pilot.index("--batch-size"):][:4]
