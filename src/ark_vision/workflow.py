@@ -146,7 +146,9 @@ def initialize_backbone(backbone, cfg, source_path):
 
 
 def set_learning_rate(optimizer, cfg, step, total_updates, warmup_updates):
-    if step < warmup_updates:
+    if step >= total_updates:
+        lr = cfg.min_lr
+    elif step < warmup_updates:
         lr = cfg.lr * (step + 1) / warmup_updates
     else:
         progress = (step - warmup_updates) / max(1, total_updates - warmup_updates - 1)
@@ -285,6 +287,24 @@ def train_epoch(task, backbone, loader, optimizer, scaler, cfg, device, precisio
     return metrics
 
 
+def check_resume_config(cfg, checkpoint):
+    """Return the completed epoch to preserve when extending a finished run."""
+    saved = experiment_from_dict(checkpoint["config"])
+    saved.data.root = cfg.data.root
+    if saved == cfg:
+        return None
+    original_epochs = saved.training.epochs
+    if checkpoint["epoch"] == original_epochs and cfg.training.epochs > original_epochs:
+        saved.training.schedule_epochs = saved.training.schedule_epochs or original_epochs
+        saved.training.epochs = cfg.training.epochs
+        if saved == cfg:
+            return original_epochs
+    raise ValueError(
+        "Resume requires the original settings except for the dataset mount. To extend a finished run, "
+        "increase --epochs and set --schedule-epochs to the original schedule length."
+    )
+
+
 def train(cfg, device_name, init_from=None, resume=None):
     cfg.validate()
     cfg.data.root = str(cfg.data_root().resolve())
@@ -298,11 +318,10 @@ def train(cfg, device_name, init_from=None, resume=None):
     scaler = torch.cuda.amp.GradScaler(enabled=cfg.training.precision == "fp16")
     checkpoint = read_checkpoint(resume) if resume else None
 
+    extension = None
+    extension_commit = None
     if checkpoint is not None:
-        saved = experiment_from_dict(checkpoint["config"])
-        saved.data.root = cfg.data.root
-        if saved != cfg:
-            raise ValueError("To resume, use the original config and overrides. Only the dataset mount may change.")
+        extension = check_resume_config(cfg, checkpoint)
         run_id = checkpoint["run_id"]
         run_dir = Path(resume).resolve().parent
         if Path(resume).resolve() != run_dir / "last.pt":
@@ -318,6 +337,7 @@ def train(cfg, device_name, init_from=None, resume=None):
         init_run = checkpoint["init_run"]
         init_from = checkpoint["init_from"]
         commit = checkpoint["commit"]
+        extension_commit = git_commit() if extension is not None else checkpoint.get("extension_commit")
     else:
         run_id = run_name(cfg)
         run_dir = Path(cfg.output_dir) / run_id
@@ -329,17 +349,25 @@ def train(cfg, device_name, init_from=None, resume=None):
     train_loader, val_loader = task.loaders()
     if len(train_loader) == 0:
         raise ValueError("The training split is empty.")
+    updates_per_epoch = math.ceil(len(train_loader) / cfg.training.accumulation)
+    schedule_epochs = cfg.training.schedule_epochs or cfg.training.epochs
     if checkpoint is not None:
+        if step != checkpoint["epoch"] * updates_per_epoch:
+            raise ValueError("The number of updates per epoch differs from the checkpoint.")
+        if extension is not None:
+            milestone = run_dir / f"epoch-{extension}.pt"
+            if not milestone.exists():
+                save_checkpoint(milestone, checkpoint)
+            print(f"Preserved {milestone}. Continuing at min_lr={cfg.training.min_lr:g}.", flush=True)
         random.setstate(checkpoint["python_rng"])
         torch.set_rng_state(checkpoint["torch_rng"])
         if device.type == "cuda" and checkpoint["cuda_rng"] is not None:
             torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
         del checkpoint
-    updates_per_epoch = math.ceil(len(train_loader) / cfg.training.accumulation)
     clock = {
         "step": step,
-        "total_updates": cfg.training.epochs * updates_per_epoch,
-        "warmup_updates": min(cfg.training.warmup_epochs, cfg.training.epochs - 1) * updates_per_epoch,
+        "total_updates": schedule_epochs * updates_per_epoch,
+        "warmup_updates": min(cfg.training.warmup_epochs, schedule_epochs - 1) * updates_per_epoch,
     }
     run_dir.mkdir(parents=True, exist_ok=True)
     write_json(run_dir / "config.json", cfg.as_dict())
@@ -347,6 +375,8 @@ def train(cfg, device_name, init_from=None, resume=None):
     common = metadata(cfg, task.model, device, run_id, commit)
     common.update(
         batch_size=cfg.training.batch_size, accumulation=cfg.training.accumulation,
+        schedule_epochs=schedule_epochs, target_epochs=cfg.training.epochs,
+        extension_commit=extension_commit,
         init_from=str(init_from) if init_from else None, init_run=init_run,
         validation_examples=len(val_loader.dataset),
         backbone_params=sum(p.numel() for p in backbone.parameters()),
@@ -373,7 +403,7 @@ def train(cfg, device_name, init_from=None, resume=None):
             writer.add_scalar("progress/epoch", epoch, clock["step"])
             writer.flush()
             payload = {
-                "run_id": run_id, "config": cfg.as_dict(), "commit": commit,
+                "run_id": run_id, "config": cfg.as_dict(), "commit": commit, "extension_commit": extension_commit,
                 "epoch": epoch, "step": clock["step"], "history": history,
                 "model": task.model.state_dict(), "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
                 "init_run": init_run, "init_from": str(init_from) if init_from else None,

@@ -30,6 +30,7 @@ class ModelConfig:
 @dataclass
 class TrainingConfig:
     epochs: int = 30
+    schedule_epochs: int | None = None
     batch_size: int = 32
     accumulation: int = 1
     seed: int = 42
@@ -82,6 +83,9 @@ class Experiment:
             raise ValueError("Epochs, batch size, accumulation, and log interval must be positive")
         if self.training.warmup_epochs < 0 or self.data.workers < 0:
             raise ValueError("Warmup epochs and workers must be nonnegative")
+        schedule = self.training.schedule_epochs
+        if schedule is not None and not 1 <= schedule <= self.training.epochs:
+            raise ValueError("schedule_epochs must be between 1 and the total number of epochs")
         if self.data.image_size < 32 or self.data.image_size % 32:
             raise ValueError("data.image_size must be a positive multiple of 32")
         if self.data.num_classes < 2:

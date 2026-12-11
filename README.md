@@ -48,6 +48,8 @@ ark-vision train --config configs/ade20k.toml --backbone ark --size tiny --init-
 
 Use `--init-from` with a classification checkpoint for the same backbone, size, and Ark settings. The dense runs resize positional weights to their input grid where needed. To resume an interrupted run, repeat its original training command with `--resume` pointing to `last.pt` and omit `--init-from`. The configs also accept overrides for `--image-size`, `--epochs`, and `--precision`. Image sizes are multiples of 32.
 
+To continue a completed 30-epoch run through epoch 40, repeat its command with `--resume path/to/last.pt --epochs 40 --schedule-epochs 30`. Keep the other training settings unchanged. This saves `epoch-30.pt`, restores the optimizer and random states, and holds the original minimum learning rate for epochs 31–40. The same command resumes an interrupted extension.
+
 Available backbones are `ark`, `convnext` (ConvNeXt v1), `vit` (ViT/16), `swin` (Swin Transformer v1), `vmamba` (VMamba), and `vim` (Vision Mamba). Each has `tiny`, `small`, and `base` variants. These are family-specific names. Compare the recorded parameter counts when choosing models at a similar scale. ConvNeXt, ViT, and Swin use `timm==1.0.22`. [timm source](https://github.com/huggingface/pytorch-image-models/tree/v1.0.22)
 
 ### VMamba and ViM setup

@@ -54,6 +54,7 @@ def config_overrides(cfg, args, checkpoint=None):
         (cfg.training, "seed", "seed"),
         (cfg.training, "precision", "precision"),
         (cfg.training, "epochs", "epochs"),
+        (cfg.training, "schedule_epochs", "schedule_epochs"),
         (cfg.training, "accumulation", "accumulation"),
     ]
     for obj, field, flag in fields:
@@ -173,10 +174,12 @@ def main():
     experiment_args(training)
     training.add_argument("--config", type=Path, required=True)
     training.add_argument("--epochs", type=int)
+    training.add_argument("--schedule-epochs", type=int,
+                          help="Length of the original warmup and cosine schedule. Later epochs hold min_lr.")
     training.add_argument("--accumulation", type=int)
     start_weights = training.add_mutually_exclusive_group()
     start_weights.add_argument("--init-from", type=Path, help="Initialize a dense run from a classification checkpoint.")
-    start_weights.add_argument("--resume", type=Path, help="Resume a run from its last.pt with the same config.")
+    start_weights.add_argument("--resume", type=Path, help="Resume last.pt, keeping the original learning-rate schedule.")
 
     evaluation = sub.add_parser("evaluate", help="Evaluate a model on its validation split.")
     timing = sub.add_parser("benchmark", help="Measure warmed inference for one or more batch sizes.")
