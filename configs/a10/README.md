@@ -7,10 +7,12 @@ The campaign runs in `~/ark-vision` on one A10. It evaluates published checkpoin
 | Readiness | Ark backward and validation smoke check on CPU, published DeiT-Tiny validation on 128 images on CPU, Ark backward and validation smoke check in BF16 on the A10, then one full ImageNet epoch for Ark-Tiny. |
 | Backbone comparison | Full ImageNet validation for published Tiny checkpoints from DeiT (ViT), ConvNeXt, Swin, VMamba, and ViM. |
 | Batch size tuning | Time real ImageNet training batches in BF16 with one optimizer update per batch. Select the fastest stable batch size. |
-| Ark-Tiny PoC | Start a fresh 30-epoch Ark-Tiny run at the selected batch size with learned threshold routing and a 10% exact-key target. |
+| Ark-Tiny PoC | Train Ark-Tiny for 30 epochs at the selected batch size with learned threshold routing and a 10% exact-key target. Continue the same run through epoch 40 at the minimum learning rate. |
 | Results | Export the ImageNet records to `runs/a10/comparison.csv`. |
 
 Ark training uses 224 × 224 inputs, BF16, and seed 42. The fresh run uses one optimizer update per batch. Its TensorBoard events and checkpoints go to `runs/a10/poc-no-accum`, and the batch sweep writes `runs/a10/campaign/batch-sweep.json`. The learned threshold run records its measured retention. Published baselines carry their checkpoint source in the evaluation results. Their scores reflect their published training recipes.
+
+The first stage warms up to 0.0005 over five epochs and decays to 0.000001 by the end of epoch 30. The extension preserves `epoch-30.pt` and continues from `last.pt` at 0.000001 for ten more epochs. The global step, AdamW state, validation history and TensorBoard run continue across the boundary. The logs are `ark-learned-no-accum.log` for epochs 1–30 and `ark-learned-40.log` for epochs 31–40.
 
 ## Follow progress
 
@@ -36,8 +38,10 @@ The controller records state in `runs/a10/campaign/state.json` and writes one lo
 
 ```bash
 tmux new-session -d -s ark-a10-campaign \
-  'cd "$HOME/ark-vision" && python3 -u scripts/a10_campaign.py'
+  'cd "$HOME/ark-vision" && uv run --no-sync python -u scripts/a10_campaign.py'
 ```
+
+When upgrading a running 30-epoch campaign, queue the updated controller once in a second tmux session with `--wait-for-controller`. It waits for the active controller to release its lock, reloads the completed jobs, then runs the extension and refreshes the comparison CSV. The progress viewer shows the extension after the handoff.
 
 ## Restore and setup logs
 

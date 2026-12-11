@@ -20,6 +20,7 @@ VIM = ".venv-vim/bin/ark-vision"
 ARCHIVED_LEARNED = "ark-learned"
 BATCH_SWEEP = "batch-sweep"
 TUNED_LEARNED = "ark-learned-no-accum"
+EXTENDED_LEARNED = "ark-learned-40"
 PREPARATION = (
     ("restore", "Restore ImageNet-1K from shared archives"),
     ("uv-setup", "Install uv and the main PyTorch environment"),
@@ -63,11 +64,11 @@ def experiment_plan():
         BATCH_SWEEP, "Measure Ark-Tiny batch sizes without accumulation", "Batch size tuning",
         (".venv/bin/python", "-u", "scripts/a10_batch_sweep.py", "--config", CONFIG),
     )
-    yield Job(
-        TUNED_LEARNED, "Ark-Tiny learned threshold without accumulation", "Ark-Tiny PoC",
-        (*training, "--router", "learned", "--epochs", "30", "--output-dir", "runs/a10/poc-no-accum"),
-        epochs=30,
-    )
+    learned = (*training, "--router", "learned", "--output-dir", "runs/a10/poc-no-accum")
+    yield Job(TUNED_LEARNED, "Ark-Tiny learned threshold, epochs 1–30", "Ark-Tiny PoC",
+              (*learned, "--epochs", "30"), epochs=30)
+    yield Job(EXTENDED_LEARNED, "Ark-Tiny learned threshold, epochs 31–40 at minimum LR", "Ark-Tiny PoC",
+              (*learned, "--epochs", "40", "--schedule-epochs", "30"), epochs=40)
     yield Job(
         "compare", "Export the ImageNet results", "Results",
         (MAIN, "compare", "--runs-dir", "runs/a10", "--output", "runs/a10/comparison.csv"), gpu=False,
@@ -112,7 +113,7 @@ class Campaign:
                 "command": list(job.command), "log": f"{job.id}.log", "epochs": job.epochs,
             })
             if (job.id == "compare" and item["status"] == "complete"
-                    and previous.get(TUNED_LEARNED, {}).get("status") != "complete"):
+                    and previous.get(EXTENDED_LEARNED, {}).get("status") != "complete"):
                 item = {"id": job.id, "status": "queued", "command": list(job.command), "log": f"{job.id}.log"}
             self.items[job.id] = {**item, "title": job.title, "stage": job.stage}
 
@@ -244,7 +245,7 @@ class Campaign:
                 *job.command, "--reference-checkpoint", str(reference.relative_to(ROOT)),
                 "--output", str(self.sweep_report.relative_to(ROOT)),
             ]
-        elif job.id == TUNED_LEARNED:
+        elif job.id in {TUNED_LEARNED, EXTENDED_LEARNED}:
             try:
                 size = self.selected_batch_size()
                 previous_command = item["command"]
@@ -266,7 +267,15 @@ class Campaign:
         if "train" in command:
             if "--resume" in command:
                 command = command[:command.index("--resume")]
-            checkpoint = self.resume_checkpoint(log_path)
+            if job.id == EXTENDED_LEARNED:
+                # Both stages share one run. Never silently start a fresh 40-epoch run.
+                checkpoint = self.resume_checkpoint(self.directory / self.items[TUNED_LEARNED]["log"])
+                if checkpoint is None:
+                    item.update(status="blocked", note="The 30-epoch Ark-Tiny checkpoint is missing.")
+                    self.publish(item["note"])
+                    return False
+            else:
+                checkpoint = self.resume_checkpoint(log_path)
             if checkpoint:
                 command += ["--resume", str(checkpoint.relative_to(ROOT))]
         note = None
@@ -359,6 +368,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--campaign-dir", type=Path, default=Path("runs/a10/campaign"))
     parser.add_argument("--min-free-mib", type=int, default=15360)
+    parser.add_argument("--wait-for-controller", action="store_true",
+                        help="Queue behind an active controller and re-read completed stages after it exits.")
     args = parser.parse_args()
     directory = (ROOT / args.campaign_dir).resolve()
     if not directory.is_relative_to(ROOT / "runs"):
@@ -368,7 +379,10 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            parser.exit(1, "A campaign controller is already running.\n")
+            if not args.wait_for_controller:
+                parser.exit(1, "A campaign controller is already running.\n")
+            print(f"[{timestamp()}] Waiting for the active campaign controller to finish.", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         return Campaign(directory, args.min_free_mib).execute()
 
 
